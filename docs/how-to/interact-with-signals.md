@@ -66,6 +66,23 @@ status = signal.set(value, timeout)
 await status
 ```
 
+## Profile how long gets and sets take
+
+To find out which signal operations make a sequence of operations slow, e.g. configuring a PandA while preparing a flyer, wrap that code in a [](#SignalProfiler). While it is active, every [](#SignalW.set), [](#SignalR.get_value), [](#SignalR.read) and [](#SignalRW.locate) on any signal is timed independently. Operations inside [](#asyncio.gather) still run in parallel:
+```python
+config_ophyd_async_logging(level="INFO")
+with SignalProfiler() as profiler:
+    await asyncio.gather(panda.seq[1].prescale.set(1), panda.seq[1].repeats.get_value())
+    await panda.pcap.arm.set(True)
+```
+Operations started together, i.e. by one task without awaiting in between, form a [](#SignalOperationGroup). Each `asyncio.gather` above makes a group, as does each separate `await`. When a group finishes, it is logged at INFO level on the `ophyd_async` logger, showing where it started, how long it took overall and how long each operation took:
+```
+2 signal operations started together from /path/to/flyer.py:42 in prepare, all done after 0.050674s:
+    0.050674s  SET        panda-seq-1-prescale  1
+    0.030369s  GET_VALUE  panda-seq-1-repeats   10
+```
+The profiler can also wrap a plan, e.g. `with SignalProfiler() as profiler: yield from my_fly_plan()`. Afterwards, `profiler.summary()` describes every group in order, and `profiler.groups` and `profiler.timings` hold the measurements. The profiling hooks are only installed while a profiler is active, so otherwise signal operations are untouched.
+
 ## Observe every value change
 
 To observe every value change and run a function on that value you can use [](#observe_value):

@@ -133,6 +133,12 @@ from ._signal_backend import (
     SignalMetadata,
     make_datakey,
 )
+from ._signal_profiler import (
+    SignalOperation,
+    SignalOperationGroup,
+    SignalOperationTiming,
+    SignalProfiler,
+)
 from ._snapshot import DeviceSnapshot
 from ._soft_signal_backend import SoftSignalBackend
 from ._standard_base import Logic, StoppedError, TransitionError
@@ -279,6 +285,10 @@ __all__ = [
     "walk_devices",
     "walk_signal_sources",
     "SignalDict",
+    "SignalProfiler",
+    "SignalOperation",
+    "SignalOperationGroup",
+    "SignalOperationTiming",
     # Readable
     "StandardReadable",
     "StandardReadableFormat",

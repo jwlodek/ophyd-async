@@ -17,6 +17,8 @@ from ophyd_async.core import (
     Array1D,
     AsyncReadable,
     Device,
+    SignalOperation,
+    SignalProfiler,
     SignalR,
     SignalRW,
     SignalX,
@@ -25,6 +27,7 @@ from ophyd_async.core import (
     StrictEnum,
     callback_on_mock_put,
     init_devices,
+    mock_puts_blocked,
     set_and_wait_for_other_value,
     set_and_wait_for_value,
     set_mock_put_proceeds,
@@ -1415,3 +1418,88 @@ def test_walk_devices_recurse_on_match(match, recurse_on_match, expected):
         list(walk_devices(tree, match=match, recurse_on_match=recurse_on_match))
         == expected
     )
+
+
+async def test_signal_profiler_groups_operations_started_together(caplog):
+    caplog.set_level(logging.INFO, logger="ophyd_async")
+    async with init_devices(mock=True):
+        a = soft_signal_rw(int)
+        b = soft_signal_rw(int)
+        c = soft_signal_rw(int, initial_value=3)
+    with SignalProfiler() as profiler:
+        with mock_puts_blocked(a, b):
+            gathered = asyncio.gather(a.set(1), b.set(value=2), c.get_value())
+            await asyncio.sleep(0.1)
+            # Finish b first, so it is recorded before a even though it started after
+            set_mock_put_proceeds(b, True)
+            await asyncio.sleep(0.01)
+            set_mock_put_proceeds(a, True)
+            await gathered
+        await asyncio.gather(b.read(), b.locate())
+    await a.set(4)
+
+    assert [(t.name, t.value) for t in profiler.timings] == [
+        ("c", 3),
+        ("b", 2),
+        ("a", 1),
+        ("b", {"b": ANY}),
+        ("b", {"setpoint": 2, "readback": 2}),
+    ]
+    gather_group, read_group = profiler.groups
+    assert [(t.name, t.operation) for t in gather_group.timings] == [
+        ("a", SignalOperation.SET),
+        ("b", SignalOperation.SET),
+        ("c", SignalOperation.GET_VALUE),
+    ]
+    set_a, set_b, get_c = gather_group.timings
+    # The blocked sets ran in parallel, alongside the get
+    assert set_a.duration >= 0.1 and set_b.duration >= 0.1
+    assert get_c.start < set_a.start + 0.05 and get_c.duration < 0.1
+    assert gather_group.duration == pytest.approx(set_a.duration, abs=0.01)
+    assert gather_group.location.startswith(f"{__file__}:")
+    assert [t.operation for t in read_group.timings] == [
+        SignalOperation.READ,
+        SignalOperation.LOCATE,
+    ]
+    assert read_group.start >= gather_group.start + gather_group.duration
+
+    logged = [
+        r.getMessage() for r in caplog.records if "started together" in r.getMessage()
+    ]
+    assert logged == [gather_group.format(), read_group.format()]
+    header, *rows = gather_group.format().splitlines()
+    assert header.startswith("3 signal operations started together from ")
+    assert header.endswith(f"all done after {gather_group.duration:.6f}s:")
+    assert [row.split()[1:] for row in rows] == [
+        ["SET", "a", "1"],
+        ["SET", "b", "2"],
+        ["GET_VALUE", "c", "3"],
+    ]
+    summary = profiler.summary().splitlines()
+    assert summary[0].startswith("3 signal operations started together at +0.000000s")
+    assert summary[4].startswith("2 signal operations started together at +0.")
+
+
+async def test_nested_signal_profilers_keep_recording_until_last_exits():
+    async with init_devices(mock=True):
+        sig = soft_signal_rw(int)
+    with SignalProfiler() as outer:
+        with SignalProfiler() as inner:
+            await sig.set(1)
+        await sig.set(2)
+    await sig.set(3)
+    assert [t.value for t in inner.timings] == [1]
+    assert [t.value for t in outer.timings] == [1, 2]
+
+
+async def test_signal_profiler_records_failed_set():
+    async with init_devices(mock=True):
+        sig = soft_signal_rw(int)
+    with SignalProfiler() as profiler, mock_puts_blocked(sig):
+        with pytest.raises(asyncio.TimeoutError):
+            await sig.set(5, timeout=0.01)
+    [timing] = profiler.timings
+    assert timing.value == 5
+    assert isinstance(timing.error, asyncio.TimeoutError)
+    assert "FAILED: TimeoutError" in profiler.summary()
+    assert profiler.summary().startswith("1 signal operation started at +0.000000s")
